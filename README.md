@@ -100,7 +100,7 @@ Unknown top-level fields are rejected, not dropped: extra data belongs in `meta`
 | `405` | A method other than `POST`. `Allow` names the accepted method |
 | `413` | Body over 1 MB, or more than 500 entries |
 | `415` | `Content-Type` is not `application/json` |
-| `429` | Rate limit exceeded for this key. `Retry-After` says when to retry |
+| `429` | Rate limit exceeded: requests per second for this key, or, when those limits are set, entries per second for this key or requests per second from this client address. `Retry-After` says when to retry |
 | `503` | Queue full, or the service is shutting down. Nothing was queued; retry the whole batch after `Retry-After` |
 
 Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem documents (`application/problem+json`).
@@ -194,6 +194,10 @@ Only the trace context (`traceparent`, `tracestate`) crosses the queue. Baggage 
 
 **Rate limiting.** A token bucket per key, refilled lazily from a clock, with no timers. It admits at most `burst + rate × t` in any interval, so with the default burst equal to the rate, a key that has been idle can send about 20 requests in its first second and 10 a second after that. A fixed window has a similar worst case; the bucket was chosen because refill is continuous (admission is not clumped at window boundaries) and burst is a separate setting (`RATE_LIMIT_BURST=1` enforces a strict rate). Buckets that have refilled are dropped, so memory does not grow with every key ever seen. If the limiter fails the request is allowed (fail open): the bounded queue still protects the process.
 
+**Entries can be limited too.** `ENTRY_RATE_LIMIT_PER_SEC` adds a second bucket per key that is charged one unit per entry. It is off by default, because the right value depends on what the workers can drain. It is checked after validation: the request limiter runs before the body is read and cannot know the batch size. An invalid batch is not charged; a valid one is charged even if the queue then turns out to be full.
+
+**Unauthenticated traffic can be limited by address.** The per-key limiter runs after authentication, so requests with a missing or wrong key are not bounded by it. `IP_RATE_LIMIT_PER_SEC` adds a bucket per client address that is checked before the key is looked up; IPv6 clients are grouped by /64. It is off by default: behind a reverse proxy every client appears to come from the proxy, and a limit keyed on the proxy's address would throttle all clients together. `TRUST_PROXY_HOPS` says how many proxies to trust for `X-Forwarded-For`. Left at 0 the header is ignored, so a client cannot choose its own bucket.
+
 **Middleware order.** Authentication and rate limiting run before the body is parsed, so unauthenticated or throttled callers cannot make the process buffer and parse payloads. `express.json` is mounted on the route, not globally.
 
 **HTTP timeouts are set, not inherited.** Idle keep-alive connections stay open for 65 s, above the 60 s idle timeout common to load balancers, so the balancer is the side that closes them and never reuses a connection the service has just dropped. A client gets 10 s to send its headers and 30 s for the whole request, against Node's defaults of 60 s and 300 s. Node checks these on an interval, so a slow connection can live up to 30 s past its limit.
@@ -223,7 +227,7 @@ Only the trace context (`traceparent`, `tracestate`) crosses the queue. Baggage 
 | Bigger process | Raise `WORKER_CONCURRENCY` and `QUEUE_CAPACITY` | Environment only |
 | N API replicas | Key store in a database, shared rate limiter (e.g. Redis), external queue | New files in `infrastructure/`, the wiring in `index.ts`, and the `messaging.system.name` value in `observability/tracing.ts`. `http/`, `ingestion/`, `processing/` and `domain/` are untouched |
 | Separate worker tier | A second entry point that only starts the worker; workers scale on queue lag, the API on request rate | One new file |
-| 100x volume and beyond | A message, an ack and a span per entry become the dominant cost. Messages, acks and spans become batch-shaped and the limiter counts entries, not requests | `domain/ports`, `processing/`, span code. This is a redesign of the consumer, not an adapter swap |
+| 100x volume and beyond | A message, an ack and a span per entry become the dominant cost. Messages, acks and spans become batch-shaped | `domain/ports`, `processing/`, span code. This is a redesign of the consumer, not an adapter swap |
 
 How the queue interface maps onto Amazon SQS, as an example of a real broker:
 
@@ -251,14 +255,14 @@ The interface does not fit a log such as Kafka, which has offsets instead of per
 | SIGTERM with 9,710 entries queued | Drained 500 more in the 10 s budget, wrote the remaining 9,210 to the dead-letter log, exited |
 | 30% simulated failure rate, 200 entries | 110 failed attempts retried; 198 entries processed, 2 dead-lettered after 4 attempts |
 
-The third row shows what protects the worker: the rate limiter counts requests, not entries, so one key can submit far more than the workers drain. The bounded queue is the backstop.
+The third row shows what protects the worker: the rate limiter counts requests, not entries, so one key can submit far more than the workers drain. The bounded queue is the backstop. Setting `ENTRY_RATE_LIMIT_PER_SEC` bounds entries per key as well.
 
 ## Guarantees and limits
 
 - A `202` means "held in this process's memory". A crash loses everything queued and in flight.
 - Delivery is at-least-once within a process: a retried entry may be processed more than once if an attempt fails after doing its work. There is no ordering guarantee.
 - The rate limit and `queue.depth` are per process. With N replicas a key gets N × 10 requests per second.
-- The rate limit bounds requests, not entries or bytes. The queue capacity bounds entries, not bytes.
+- By default the rate limit bounds requests, not entries; `ENTRY_RATE_LIMIT_PER_SEC` adds a per-key entry budget. Neither bounds bytes, and the queue capacity bounds entries, not bytes.
 - The queue is shared: one key sending full batches can fill it and cause `503`s for others.
 - Three retries with sub-second backoff cover transient failures. In a sustained outage of whatever the processor depends on, every entry is dead-lettered within a couple of seconds; there is no circuit breaker.
 - A span per entry per attempt means telemetry volume grows with log volume. Sampling belongs in the SDK configuration (`OTEL_TRACES_SAMPLER`) or a collector.
@@ -274,6 +278,11 @@ All optional. See [`.env.example`](./.env.example).
 | `API_KEYS` | a development key | Comma-separated `id:secret` pairs. Required when `NODE_ENV=production`: the service refuses to start if the development key is in use, whether by default or set explicitly |
 | `RATE_LIMIT_PER_SEC` | `10` | Sustained requests per second per key |
 | `RATE_LIMIT_BURST` | same as the rate | Bucket size |
+| `ENTRY_RATE_LIMIT_PER_SEC` | unset | Sustained entries per second per key. Unset: entries are not limited |
+| `ENTRY_RATE_LIMIT_BURST` | the larger of the rate and `MAX_BATCH_ENTRIES` | Bucket size. Must hold a full batch |
+| `IP_RATE_LIMIT_PER_SEC` | unset | Sustained requests per second per client address, checked before authentication. Unset: no such limit |
+| `IP_RATE_LIMIT_BURST` | same as the rate | Bucket size |
+| `TRUST_PROXY_HOPS` | `0` | Reverse proxies in front of the service. Needed for the address limit to see real clients behind a proxy |
 | `HTTP_KEEP_ALIVE_TIMEOUT_MS` | `65000` | How long an idle keep-alive connection stays open |
 | `HTTP_HEADERS_TIMEOUT_MS` | `10000` | Time allowed to receive the request headers |
 | `HTTP_REQUEST_TIMEOUT_MS` | `30000` | Time allowed to receive the whole request. Must not be below the headers timeout |

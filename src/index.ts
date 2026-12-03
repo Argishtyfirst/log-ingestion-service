@@ -55,6 +55,13 @@ let exitCode = 0;
 const app = createApp({
     keys: new InMemoryApiKeyStore(config.apiKeys),
     limiter: new TokenBucketRateLimiter({ ratePerSec: config.rateLimit.perSec, burst: config.rateLimit.burst }),
+    entryLimiter:
+        config.entryRateLimit &&
+        new TokenBucketRateLimiter({ ratePerSec: config.entryRateLimit.perSec, burst: config.entryRateLimit.burst }),
+    addressLimiter:
+        config.ipRateLimit &&
+        new TokenBucketRateLimiter({ ratePerSec: config.ipRateLimit.perSec, burst: config.ipRateLimit.burst }),
+    trustProxyHops: config.server.trustProxyHops,
     queue,
     ...config.http,
     isDraining: () => draining,

@@ -12,6 +12,8 @@ const blankAsUnset = (value: unknown) => (typeof value === 'string' && value.tri
 const int = (fallback: number, min = 0, max = Number.MAX_SAFE_INTEGER) =>
     z.preprocess(blankAsUnset, z.coerce.number().int().min(min).max(max).default(fallback));
 
+const optionalInt = (min: number) => z.preprocess(blankAsUnset, z.coerce.number().int().min(min).optional());
+
 // setTimeout fires after 1 ms for delays above 2^31 - 1.
 const ms = (fallback: number, min = 0) => int(fallback, min, MAX_TIMER_MS);
 
@@ -20,7 +22,15 @@ const envSchema = z.object({
     API_KEYS: z.preprocess(blankAsUnset, z.string().default(DEV_API_KEYS)),
 
     RATE_LIMIT_PER_SEC: int(10, 1),
-    RATE_LIMIT_BURST: z.preprocess(blankAsUnset, z.coerce.number().int().min(1).optional()),
+    RATE_LIMIT_BURST: optionalInt(1),
+    // Unset: entries are not limited per key, and the bounded queue is the only backstop.
+    ENTRY_RATE_LIMIT_PER_SEC: optionalInt(1),
+    ENTRY_RATE_LIMIT_BURST: optionalInt(1),
+    // Unset: requests are not limited per client address, so unauthenticated traffic is unbounded.
+    IP_RATE_LIMIT_PER_SEC: optionalInt(1),
+    IP_RATE_LIMIT_BURST: optionalInt(1),
+    // Reverse proxies in front of the service. 0: the socket's peer is the client.
+    TRUST_PROXY_HOPS: int(0, 0, 32),
 
     // Above the 60 s idle timeout common to load balancers, so the balancer closes idle connections, not the service.
     HTTP_KEEP_ALIVE_TIMEOUT_MS: ms(65_000),
@@ -66,6 +76,40 @@ export function parseApiKeys(raw: string): Array<{ id: string; secret: string }>
     return keys;
 }
 
+interface Bucket {
+    perSec: number;
+    burst: number;
+}
+
+function entryRateLimitFrom(parsed: z.infer<typeof envSchema>): Bucket | undefined {
+    const perSec = parsed.ENTRY_RATE_LIMIT_PER_SEC;
+    if (perSec === undefined) {
+        if (parsed.ENTRY_RATE_LIMIT_BURST !== undefined) {
+            throw new Error('ENTRY_RATE_LIMIT_BURST has no effect without ENTRY_RATE_LIMIT_PER_SEC');
+        }
+        return undefined;
+    }
+    // One request can cost a whole batch, and a cost above the burst can never be allowed.
+    const burst = parsed.ENTRY_RATE_LIMIT_BURST ?? Math.max(perSec, parsed.MAX_BATCH_ENTRIES);
+    if (burst < parsed.MAX_BATCH_ENTRIES) {
+        throw new Error(
+            'ENTRY_RATE_LIMIT_BURST must be >= MAX_BATCH_ENTRIES, or a full-size batch could never be accepted',
+        );
+    }
+    return { perSec, burst };
+}
+
+function ipRateLimitFrom(parsed: z.infer<typeof envSchema>): Bucket | undefined {
+    const perSec = parsed.IP_RATE_LIMIT_PER_SEC;
+    if (perSec === undefined) {
+        if (parsed.IP_RATE_LIMIT_BURST !== undefined) {
+            throw new Error('IP_RATE_LIMIT_BURST has no effect without IP_RATE_LIMIT_PER_SEC');
+        }
+        return undefined;
+    }
+    return { perSec, burst: parsed.IP_RATE_LIMIT_BURST ?? perSec };
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     const result = envSchema.safeParse(env);
     if (!result.success) {
@@ -89,6 +133,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
         );
     }
 
+    const entryRateLimit = entryRateLimitFrom(parsed);
+    const ipRateLimit = ipRateLimitFrom(parsed);
+
     // Checked on the parsed keys, not on whether API_KEYS is set: .env.example can put the development key there.
     const apiKeys = parseApiKeys(parsed.API_KEYS);
     const usingDevApiKeys = apiKeys.some((key) => key.secret === DEV_SECRET);
@@ -104,7 +151,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
             perSec: parsed.RATE_LIMIT_PER_SEC,
             burst: parsed.RATE_LIMIT_BURST ?? parsed.RATE_LIMIT_PER_SEC,
         },
+        entryRateLimit,
+        ipRateLimit,
         server: {
+            trustProxyHops: parsed.TRUST_PROXY_HOPS,
             keepAliveTimeoutMs: parsed.HTTP_KEEP_ALIVE_TIMEOUT_MS,
             headersTimeoutMs: parsed.HTTP_HEADERS_TIMEOUT_MS,
             requestTimeoutMs: parsed.HTTP_REQUEST_TIMEOUT_MS,

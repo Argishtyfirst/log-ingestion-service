@@ -30,19 +30,19 @@ export class TokenBucketRateLimiter implements RateLimiter {
         return this.buckets.size;
     }
 
-    async consume(keyId: string): Promise<RateLimitDecision> {
+    async consume(key: string, cost = 1): Promise<RateLimitDecision> {
         const now = this.now();
         this.sweepIfDue(now);
 
-        const bucket = this.buckets.get(keyId) ?? { tokens: this.burst, updatedAt: now };
+        const bucket = this.buckets.get(key) ?? { tokens: this.burst, updatedAt: now };
         bucket.tokens = this.refilled(bucket, now);
         bucket.updatedAt = now;
-        this.buckets.set(keyId, bucket);
+        this.buckets.set(key, bucket);
 
-        if (bucket.tokens < 1) {
-            return { allowed: false, retryAfterMs: Math.ceil((1 - bucket.tokens) / this.ratePerMs) };
+        if (bucket.tokens < cost) {
+            return { allowed: false, retryAfterMs: Math.ceil((cost - bucket.tokens) / this.ratePerMs) };
         }
-        bucket.tokens -= 1;
+        bucket.tokens -= cost;
         return { allowed: true, retryAfterMs: 0 };
     }
 

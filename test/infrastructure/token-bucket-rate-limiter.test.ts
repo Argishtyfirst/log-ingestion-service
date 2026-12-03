@@ -58,6 +58,19 @@ describe('TokenBucketRateLimiter', () => {
         expect(decisions.filter((d) => d.allowed)).toHaveLength(10);
     });
 
+    it('takes the given cost in one go, or nothing at all', async () => {
+        const { limiter, clock } = limiterAt();
+
+        expect(await limiter.consume('a', 4)).toEqual({ allowed: true, retryAfterMs: 0 });
+        expect(await limiter.consume('a', 4)).toEqual({ allowed: true, retryAfterMs: 0 });
+        // 2 tokens left: a cost of 4 is refused whole, and waits for the 2 that are missing.
+        expect(await limiter.consume('a', 4)).toEqual({ allowed: false, retryAfterMs: 200 });
+        expect((await limiter.consume('a', 2)).allowed).toBe(true);
+
+        clock.now += 400;
+        expect((await limiter.consume('a', 4)).allowed).toBe(true);
+    });
+
     it('tracks each key separately', async () => {
         const { limiter } = limiterAt();
         await consumeMany(limiter, 'a', 10);

@@ -9,7 +9,12 @@ describe('loadConfig', () => {
             port: 3003,
             usingDevApiKeys: true,
             rateLimit: { perSec: 10, burst: 10 },
-            server: { keepAliveTimeoutMs: 65_000, headersTimeoutMs: 10_000, requestTimeoutMs: 30_000 },
+            server: {
+                trustProxyHops: 0,
+                keepAliveTimeoutMs: 65_000,
+                headersTimeoutMs: 10_000,
+                requestTimeoutMs: 30_000,
+            },
             http: { maxBodyBytes: 1_048_576, maxBatchEntries: 500 },
             queue: { capacity: 10_000 },
             worker: { concurrency: 5, maxRetries: 3, retryBaseMs: 200, retryMaxMs: 5000, processTimeoutMs: 2000 },
@@ -30,6 +35,29 @@ describe('loadConfig', () => {
         expect(config.worker.maxRetries).toBe(0);
         expect(config.rateLimit).toEqual({ perSec: 10, burst: 50 });
         expect(config.usingDevApiKeys).toBe(false);
+    });
+
+    it('leaves entries unlimited unless an entry rate is set', () => {
+        expect(loadConfig({}).entryRateLimit).toBeUndefined();
+    });
+
+    it('sizes the entry burst to fit a full batch by default', () => {
+        expect(loadConfig({ ENTRY_RATE_LIMIT_PER_SEC: '100' }).entryRateLimit).toEqual({ perSec: 100, burst: 500 });
+        expect(loadConfig({ ENTRY_RATE_LIMIT_PER_SEC: '2000' }).entryRateLimit).toEqual({ perSec: 2000, burst: 2000 });
+        expect(loadConfig({ ENTRY_RATE_LIMIT_PER_SEC: '100', ENTRY_RATE_LIMIT_BURST: '800' }).entryRateLimit).toEqual({
+            perSec: 100,
+            burst: 800,
+        });
+    });
+
+    it('leaves client addresses unlimited unless an address rate is set', () => {
+        expect(loadConfig({}).ipRateLimit).toBeUndefined();
+        expect(loadConfig({ IP_RATE_LIMIT_PER_SEC: '100' }).ipRateLimit).toEqual({ perSec: 100, burst: 100 });
+        expect(loadConfig({ IP_RATE_LIMIT_PER_SEC: '100', IP_RATE_LIMIT_BURST: '300' }).ipRateLimit).toEqual({
+            perSec: 100,
+            burst: 300,
+        });
+        expect(loadConfig({ TRUST_PROXY_HOPS: '2' }).server.trustProxyHops).toBe(2);
     });
 
     it('starts in production once API_KEYS is set', () => {
@@ -66,6 +94,13 @@ describe('loadConfig', () => {
         ['a concurrency too large to start', { WORKER_CONCURRENCY: '10000000000' }],
         ['a timeout that is not above the processing delay', { PROCESS_TIMEOUT_MS: '100', PROCESS_DELAY_MS: '100' }],
         ['a retry base above the retry maximum', { RETRY_BASE_MS: '9000', RETRY_MAX_MS: '100' }],
+        [
+            'an entry burst too small for a full batch',
+            { ENTRY_RATE_LIMIT_PER_SEC: '100', ENTRY_RATE_LIMIT_BURST: '499' },
+        ],
+        ['an entry burst without an entry rate', { ENTRY_RATE_LIMIT_BURST: '800' }],
+        ['an address burst without an address rate', { IP_RATE_LIMIT_BURST: '50' }],
+        ['a negative number of trusted proxies', { TRUST_PROXY_HOPS: '-1' }],
         [
             'a headers timeout above the request timeout',
             { HTTP_HEADERS_TIMEOUT_MS: '5000', HTTP_REQUEST_TIMEOUT_MS: '1000' },

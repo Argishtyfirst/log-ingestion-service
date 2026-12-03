@@ -149,6 +149,105 @@ describe('POST /logs/json', () => {
         });
     });
 
+    describe('entry rate limiting', () => {
+        function buildWithEntryLimit(perSec: number, burst: number) {
+            const clock = { now: 0 };
+            const entryLimiter = new TokenBucketRateLimiter({ ratePerSec: perSec, burst, now: () => clock.now });
+            return { ...build({ entryLimiter }), clock };
+        }
+        const entries = (count: number) => Array.from({ length: count }, () => record());
+
+        it('charges one unit per entry and answers 429 once the key has used its budget', async () => {
+            const { app, queue, clock } = buildWithEntryLimit(5, 5);
+
+            expect((await post(app, entries(3))).status).toBe(202);
+            const limited = await post(app, entries(3));
+
+            expect(limited.status).toBe(429);
+            expect(limited.body.detail).toMatch(/^Entry rate limit exceeded/);
+            expect(limited.headers['retry-after']).toBe('1');
+            expect(queue.published).toHaveLength(3);
+
+            clock.now += 200;
+            expect((await post(app, entries(3))).status).toBe(202);
+        });
+
+        it('keeps a separate entry budget per key', async () => {
+            const { app } = buildWithEntryLimit(5, 5);
+            await post(app, entries(5));
+
+            expect((await post(app, entries(1))).status).toBe(429);
+            expect((await post(app, entries(5), { Authorization: `Bearer ${OTHER_KEY}` })).status).toBe(202);
+        });
+
+        it('does not charge for a batch that fails validation', async () => {
+            const { app } = buildWithEntryLimit(5, 5);
+
+            expect((await post(app, [record(), { level: 'info' }, record(), record(), record()])).status).toBe(400);
+            expect((await post(app, entries(5))).status).toBe(202);
+        });
+
+        it('fails open when the entry limiter is unavailable', async () => {
+            vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+            const { app } = build({ entryLimiter: { consume: async () => Promise.reject(new Error('redis down')) } });
+
+            expect((await post(app, entries(2))).status).toBe(202);
+        });
+
+        it('does not limit entries when no entry limiter is configured', async () => {
+            const { app, queue } = build();
+
+            for (let i = 0; i < 3; i += 1) expect((await post(app, entries(5))).status).toBe(202);
+            expect(queue.published).toHaveLength(15);
+        });
+    });
+
+    describe('rate limiting by client address', () => {
+        const addressLimiter = () => new TokenBucketRateLimiter({ ratePerSec: 2, burst: 2, now: () => 0 });
+        const from = (app: ReturnType<typeof createApp>, forwardedFor: string) =>
+            request(app).post('/logs/json').set(auth).set('X-Forwarded-For', forwardedFor).send([record()]);
+
+        it('bounds requests that carry no valid key, before the key is looked up', async () => {
+            const findByHash = vi.fn(async () => null);
+            const { app } = build({ addressLimiter: addressLimiter(), keys: { findByHash } });
+            const bad = { Authorization: 'Bearer wrong' };
+
+            expect((await post(app, [record()], bad)).status).toBe(401);
+            expect((await post(app, [record()], bad)).status).toBe(401);
+            const limited = await post(app, [record()], bad);
+
+            expect(limited.status).toBe(429);
+            expect(limited.body.detail).toBe('Too many requests from this address.');
+            expect(limited.headers['retry-after']).toBe('1');
+            expect(findByHash).toHaveBeenCalledTimes(2);
+        });
+
+        it('ignores X-Forwarded-For unless a proxy is trusted, so a client cannot pick its own bucket', async () => {
+            const { app } = build({ addressLimiter: addressLimiter() });
+
+            expect((await from(app, '203.0.113.1')).status).toBe(202);
+            expect((await from(app, '203.0.113.2')).status).toBe(202);
+            expect((await from(app, '203.0.113.3')).status).toBe(429);
+        });
+
+        it('limits each forwarded client separately once the proxy is trusted', async () => {
+            const { app } = build({ addressLimiter: addressLimiter(), trustProxyHops: 1 });
+
+            expect((await from(app, '203.0.113.1')).status).toBe(202);
+            expect((await from(app, '203.0.113.1')).status).toBe(202);
+            expect((await from(app, '203.0.113.1')).status).toBe(429);
+            expect((await from(app, '203.0.113.2')).status).toBe(202);
+        });
+
+        it('does not limit by address when no address limiter is configured', async () => {
+            const { app } = build();
+
+            for (let i = 0; i < 5; i += 1) {
+                expect((await post(app, [record()], { Authorization: 'Bearer wrong' })).status).toBe(401);
+            }
+        });
+    });
+
     describe('middleware order', () => {
         it('answers 401, not 400 or 413, to an unauthenticated request with a bad body', async () => {
             const { app } = build({ maxBodyBytes: 10 });
