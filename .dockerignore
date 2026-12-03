@@ -1,0 +1,10 @@
+node_modules
+dist
+coverage
+.git
+.idea
+.env
+*.log
+*.md
+test
+scripts
