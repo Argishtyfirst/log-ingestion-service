@@ -115,10 +115,7 @@ Unauthenticated, and not traced.
 
 ## How it works
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/request-flow-dark.gif">
-  <img src="docs/request-flow-light.gif" width="100%" alt="Animation of one batch of three logs passing through the service: the client posts it, the HTTP layer runs seven checks and answers 202, three jobs wait in the queue, three worker loops take one each, one attempt fails and is retried, and all three logs are printed. The trace grows to six spans alongside.">
-</picture>
+<img src="docs/request-flow.gif" width="100%" alt="Animation of one batch of three logs passing through the service: the client posts it, the HTTP layer runs seven checks and answers 202, three jobs wait in the queue, three worker loops take one each, one attempt fails and is retried, and all three logs are printed. The trace grows to six spans alongside.">
 
 One batch of three logs, from the request to the last span: the seven checks in the HTTP layer, the queue, the worker loops, one failed attempt and its retry. The animation loops every 31 seconds.
 
