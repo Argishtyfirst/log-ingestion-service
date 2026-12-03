@@ -1,0 +1,32 @@
+import { trace } from '@opentelemetry/api';
+
+type Fields = Record<string, unknown>;
+
+function withTraceContext(fields: Fields): Fields {
+    const spanContext = trace.getActiveSpan()?.spanContext();
+    if (!spanContext || !trace.isSpanContextValid(spanContext)) return fields;
+    return { ...fields, trace_id: spanContext.traceId, span_id: spanContext.spanId };
+}
+
+function write(stream: NodeJS.WriteStream, fields: Fields): void {
+    stream.write(JSON.stringify(withTraceContext(fields)) + '\n');
+}
+
+export const logger = {
+    info: (message: string, fields: Fields = {}) => write(process.stdout, { level: 'info', message, ...fields }),
+    warn: (message: string, fields: Fields = {}) => write(process.stderr, { level: 'warn', message, ...fields }),
+    error: (message: string, fields: Fields = {}) => write(process.stderr, { level: 'error', message, ...fields }),
+};
+
+export function writeStdoutLine(fields: Fields): void {
+    write(process.stdout, fields);
+}
+
+export function toError(value: unknown): Error {
+    return value instanceof Error ? value : new Error(String(value));
+}
+
+export function errorFields(value: unknown): { error_name: string; error_message: string } {
+    const error = toError(value);
+    return { error_name: error.name, error_message: error.message };
+}
