@@ -1,8 +1,8 @@
 # Log ingestion service
 
-A small HTTP service that accepts batches of structured log entries, queues them, and processes them in the background, instrumented with OpenTelemetry and exporting traces to Dash0.
+A small HTTP service that accepts batches of structured log entries, puts them on an in-memory queue and processes them in the background. It is instrumented with OpenTelemetry and sends its traces and metrics to Dash0.
 
-The assignment text is in [ASSIGNMENT.md](./ASSIGNMENT.md).
+This is my solution to the take-home in [ASSIGNMENT.md](./ASSIGNMENT.md).
 
 - [Run it](#run-it)
 - [API](#api)
@@ -14,7 +14,7 @@ The assignment text is in [ASSIGNMENT.md](./ASSIGNMENT.md).
 - [Guarantees and limits](#guarantees-and-limits)
 - [Configuration](#configuration)
 - [Tests](#tests)
-- [Not built](#not-built)
+- [Future improvements](#future-improvements)
 
 ## Run it
 
@@ -42,7 +42,7 @@ Without configuration the service runs with a built-in development key and expor
 cp .env.example .env
 ```
 
-Set `OTEL_EXPORTER_OTLP_ENDPOINT` and the auth token in `OTEL_EXPORTER_OTLP_HEADERS` (both are under *Settings* in Dash0), then `pnpm start`. Traces and metrics go to the same endpoint. No vendor code is involved: the service uses `@opentelemetry/sdk-node` and the standard `OTEL_*` variables.
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` and the auth token in `OTEL_EXPORTER_OTLP_HEADERS` (both are under *Settings* in Dash0), then `pnpm start`. Traces and metrics go to the same endpoint. The service has no Dash0-specific code. It uses `@opentelemetry/sdk-node` and the standard `OTEL_*` variables.
 
 ### See traces without an account
 
@@ -91,7 +91,7 @@ Body: a JSON array of 1 to 500 log records.
 | `message` | Non-empty string, at most 16,384 characters |
 | `meta` | Optional object, at most 32 keys. `host` and `service` are strings; other keys must be strings, numbers, booleans or null. The key `__proto__` is rejected |
 
-Unknown top-level fields are rejected, not dropped: extra data belongs in `meta`.
+Unknown top-level fields are rejected instead of being dropped. Extra data belongs in `meta`.
 
 | Status | Meaning |
 |---|---|
@@ -165,10 +165,10 @@ POST /logs/json                    SERVER    created by the http/express instrum
    └─ process logs.ingest          CONSUMER  entry 1, attempt 2
 ```
 
-- **Context crosses the queue as data.** The handler injects the W3C `traceparent` into `job.headers` once per batch. The worker extracts it and starts its span from that context, never from its own active context. The same thing would work across a process boundary.
-- **Inbound trace context is trusted.** A client that sends `traceparent` chooses the trace ID of the spans its request produces, so an agent's own trace continues into this service. With the default parent-based sampler its sampled flag also decides whether the request is traced; `OTEL_TRACES_SAMPLER=always_on` in `.env.example` overrides that. A deployment that must not let tenants choose trace IDs would start a new root span at the edge and attach the inbound context as a link.
-- **One span per attempt.** A retry is a new sibling span. Each span therefore has one outcome and one duration, and backoff time is not inside any span.
-- **Failures** go through one helper, `failSpan`: `recordException`, `error.type`, and ERROR status with a message. Successful spans keep status UNSET.
+- Context crosses the queue as data. The handler injects the W3C `traceparent` into `job.headers` once per batch. The worker extracts it and starts its span from that context, never from its own active context. The same thing would work across a process boundary.
+- Inbound trace context is trusted. A client that sends `traceparent` chooses the trace ID of the spans its request produces, so an agent's own trace continues into this service. With the default parent-based sampler its sampled flag also decides whether the request is traced; `OTEL_TRACES_SAMPLER=always_on` in `.env.example` overrides that. A deployment that must not let tenants choose trace IDs would start a new root span at the edge and attach the inbound context as a link.
+- Every attempt gets its own span, so a retry is a new sibling. Each span has one outcome and one duration, and backoff time is not inside any span.
+- Failures go through one helper, `failSpan`, which calls `recordException`, sets `error.type` and sets ERROR status with a message. Successful spans keep status UNSET.
 
 ### Attribute definitions
 
@@ -185,13 +185,13 @@ The spans also carry `messaging.*` attributes from the OpenTelemetry messaging c
 
 Each processed entry is written to STDOUT as one JSON line. When tracing is on, the line carries the `trace_id` and `span_id` of its span; with no exporter configured there is no span and the line has neither.
 
-Only the trace context (`traceparent`, `tracestate`) crosses the queue. Baggage sent by a client is not copied into jobs: it would be duplicated once per entry.
+Only the trace context (`traceparent`, `tracestate`) crosses the queue. Baggage sent by a client is not copied into jobs, because it would be duplicated once per entry.
 
-### Two choices worth explaining
+### Child spans, and ERROR on retried attempts
 
-**Child span, not a link.** The assignment asks for a child span per entry, so the worker span is a child of the request's trace. The messaging conventions prefer a *link* from the processing span to the creating span, and allow parent/child for single messages. Parent/child has a cost at scale: with a deep backlog a trace stays open for minutes and can hold up to 2 + 500 × 4 spans. Switching is one change in `processing/run-attempt.ts` (start the span as a root with `links` to the extracted context).
+I made the worker span a child of the request's trace because the assignment asks for a child span per entry. The messaging conventions prefer a *link* from the processing span to the creating span, and allow parent/child for single messages. Parent/child has a cost at scale: with a deep backlog a trace stays open for minutes and can hold up to 2 + 500 × 4 spans. Switching is one change in `processing/run-attempt.ts` (start the span as a root with `links` to the extracted context).
 
-**ERROR on every failed attempt.** A span for an attempt that failed is marked ERROR even if a later attempt succeeds, because that attempt did fail and the assignment asks for failures to be marked. The trade-off is that transient failures count towards the error rate of `process logs.ingest`. `worker.outcome` separates the two cases: `retry` is transient, `dead_lettered` is final.
+A span for a failed attempt is marked ERROR even if a later attempt succeeds. That attempt did fail, and the assignment asks for failures to be marked. The cost is that transient failures count towards the error rate of `process logs.ingest`. `worker.outcome` tells the two cases apart: `retry` is transient, `dead_lettered` is final.
 
 ## Metrics
 
@@ -206,45 +206,66 @@ Only the trace context (`traceparent`, `tracestate`) crosses the queue. Baggage 
 
 The HTTP instrumentation adds the standard `http.server.request.duration` histogram.
 
-- **Why a gauge for the queue.** The `queue.depth` span attribute is only written when a worker picks an entry up, so it says nothing when the workers are stalled. The gauge is read at every export.
-- **No per-key series.** No metric carries the API key id: a series per key would grow with the number of tenants. The key id is on the request span.
-- **Export.** Metrics go over OTLP to the same endpoint as traces, every 60 s by default (`OTEL_METRIC_EXPORT_INTERVAL`) and once more on shutdown. `OTEL_METRICS_EXPORTER=none` turns them off. Like the rate limit, they are per process.
+The queue has a gauge because the `queue.depth` span attribute is only written when a worker picks an entry up, so it says nothing when the workers are stalled. The gauge is read at every export.
+
+No metric carries the API key id, since a series per key would grow with the number of tenants. The key id is on the request span.
+
+Metrics go over OTLP to the same endpoint as traces, every 60 s by default (`OTEL_METRIC_EXPORT_INTERVAL`) and once more on shutdown. `OTEL_METRICS_EXPORTER=none` turns them off. Like the rate limit, they are per process.
 
 ## Design decisions
 
-**Authentication.** `ApiKeyStore.findByHash(sha256)` is async and takes the SHA-256 of the presented key, so a database adapter is a drop-in and no adapter needs to store raw keys. The in-memory store keeps only hashes. If the store fails the request gets `503` (fail closed).
+These follow a request through the service: the HTTP layer first, then the queue and the workers, then shutdown.
 
-**Rate limiting.** A token bucket per key, refilled lazily from a clock, with no timers. It admits at most `burst + rate × t` in any interval, so with the default burst equal to the rate, a key that has been idle can send about 20 requests in its first second and 10 a second after that. A fixed window has a similar worst case; the bucket was chosen because refill is continuous (admission is not clumped at window boundaries) and burst is a separate setting (`RATE_LIMIT_BURST=1` enforces a strict rate). Buckets that have refilled are dropped, so memory does not grow with every key ever seen. If the limiter fails the request is allowed (fail open): the bounded queue still protects the process.
+### In front of the queue
 
-**Entries can be limited too.** `ENTRY_RATE_LIMIT_PER_SEC` adds a second bucket per key that is charged one unit per entry. It is off by default, because the right value depends on what the workers can drain. It is checked after validation: the request limiter runs before the body is read and cannot know the batch size. An invalid batch is not charged; a valid one is charged even if the queue then turns out to be full.
+Authentication looks keys up by hash. `ApiKeyStore.findByHash(sha256)` is async and takes the SHA-256 of the presented key, so a database adapter can replace the in-memory one and no adapter needs to store raw keys. The in-memory store keeps only hashes. If the store fails the request gets `503` (fail closed).
 
-**Unauthenticated traffic can be limited by address.** The per-key limiter runs after authentication, so requests with a missing or wrong key are not bounded by it. `IP_RATE_LIMIT_PER_SEC` adds a bucket per client address that is checked before the key is looked up; IPv6 clients are grouped by /64. It is off by default: behind a reverse proxy every client appears to come from the proxy, and a limit keyed on the proxy's address would throttle all clients together. `TRUST_PROXY_HOPS` says how many proxies to trust for `X-Forwarded-For`. Left at 0 the header is ignored, so a client cannot choose its own bucket.
+The rate limiter is a token bucket per key, refilled lazily from a clock, with no timers. It admits at most `burst + rate × t` in any interval, so with the default burst equal to the rate, a key that has been idle can send about 20 requests in its first second and 10 a second after that. A fixed window has a similar worst case. I chose the bucket because refill is continuous (admission is not clumped at window boundaries) and burst is a separate setting (`RATE_LIMIT_BURST=1` enforces a strict rate). Buckets that have refilled are dropped, so memory does not grow with every key ever seen. If the limiter fails the request is allowed (fail open), because the bounded queue still protects the process.
 
-**Middleware order.** Authentication and rate limiting run before the body is parsed, so unauthenticated or throttled callers cannot make the process buffer and parse payloads. `express.json` is mounted on the route, not globally.
+Entries can be limited as well. `ENTRY_RATE_LIMIT_PER_SEC` adds a second bucket per key that is charged one unit per entry. It is off by default, because the right value depends on what the workers can drain. It is checked after validation, since the request limiter runs before the body is read and cannot know the batch size. An invalid batch is not charged; a valid one is charged even if the queue then turns out to be full.
 
-**HTTP timeouts are set, not inherited.** Idle keep-alive connections stay open for 65 s, above the 60 s idle timeout common to load balancers, so the balancer is the side that closes them and never reuses a connection the service has just dropped. A client gets 10 s to send its headers and 30 s for the whole request, against Node's defaults of 60 s and 300 s. Node checks these on an interval, so a slow connection can live up to 30 s past its limit.
+Unauthenticated traffic can be limited by address. The per-key limiter runs after authentication, so requests with a missing or wrong key are not bounded by it. `IP_RATE_LIMIT_PER_SEC` adds a bucket per client address that is checked before the key is looked up; IPv6 clients are grouped by /64. It is off by default because behind a reverse proxy every client appears to come from the proxy, and a limit keyed on the proxy's address would throttle all clients together. `TRUST_PROXY_HOPS` says how many proxies to trust for `X-Forwarded-For`. Left at 0 the header is ignored, so a client cannot choose its own bucket.
 
-**Validation is all-or-nothing and strict.** One invalid entry rejects the batch, so a client never has to work out which part of a request was accepted. An unknown field is an error, because accepting a record while dropping part of it is silent data loss. The alternative, used by OTLP, is partial success with a rejected count.
+Authentication and rate limiting run before the body is parsed, so unauthenticated or throttled callers cannot make the process buffer and parse payloads. That is why `express.json` is mounted on the route and not globally.
 
-**The queue interface is broker-shaped.** `publish` is all-or-nothing; `receive(max, signal)` is a long poll; each delivery is settled with `ack()`, `retry(delayMs)` or `deadLetter(reason)`. The attempt number and the queue depth come from the delivery, not from state kept in the worker, so the retry budget would survive redelivery to another process. Jobs are plain JSON, and the in-memory queue round-trips them through JSON to keep that honest.
+The HTTP timeouts are set explicitly instead of being left at Node's defaults. Idle keep-alive connections stay open for 65 s, above the 60 s idle timeout common to load balancers, so the balancer is the side that closes them and never reuses a connection the service has just dropped. A client gets 10 s to send its headers and 30 s for the whole request, against Node's defaults of 60 s and 300 s. Node checks these on an interval, so a slow connection can live up to 30 s past its limit.
 
-**Concurrency is the number of loops.** The worker runs `WORKER_CONCURRENCY` loops. Each takes one entry, processes it, settles it, and only then takes another. There is no slot counter to leak and no promise left unawaited.
+Validation is all-or-nothing and strict. One invalid entry rejects the batch, so a client never has to work out which part of a request was accepted. An unknown field is an error, because accepting a record while dropping part of it is silent data loss. The alternative, used by OTLP, is partial success with a rejected count.
 
-**Retries do not hold a slot.** A failed attempt is settled with `retry(delay)`, which returns the entry to the queue and frees the loop. "Retried up to 3 times" is read as one attempt plus three retries. Backoff is exponential with full jitter, from a 200 ms base.
+### The queue and the workers
 
-**Memory is bounded.** The queue's invariant is `ready + delayed + in-flight ≤ capacity`, checked on publish. A retry keeps its slot, so `retry()` can never be refused. Every field is capped (timestamp 40 characters, message 16 KB, 32 meta values of 1 KB), so the largest entry is about 53,000 characters and the worst case at the default capacity is about 0.5 GB, or about twice that for text outside Latin-1, which Node.js stores at two bytes per character. It is reached only by a client that sends nothing but maximum-size entries. A dequeued entry is released as soon as it is settled. The capacity counts entries, not bytes; a byte budget would be the tighter bound.
+The queue interface is shaped like a broker's. `publish` is all-or-nothing; `receive(max, signal)` is a long poll; each delivery is settled with `ack()`, `retry(delayMs)` or `deadLetter(reason)`. The attempt number and the queue depth come from the delivery, not from state kept in the worker, so the retry budget would survive redelivery to another process. Jobs are plain JSON, and the in-memory queue round-trips them through JSON to keep that honest.
 
-**Per-attempt timeout.** An attempt that runs longer than `PROCESS_TIMEOUT_MS` fails like any other failure, so a hung processor cannot hold a loop forever. The loop is freed at the timeout whether or not the processor stopped, so a `LogProcessor` must honour the abort signal: one that ignores it keeps running beyond the concurrency limit and can finish after its retry has started.
+Concurrency is the number of loops. The worker runs `WORKER_CONCURRENCY` of them. Each takes one entry, processes it, settles it, and only then takes another. There is no slot counter to leak and no promise left unawaited.
 
-**Shutdown.** On SIGTERM: answer new requests and `/readyz` with `503` while the workers drain the queue for up to `SHUTDOWN_DRAIN_MS`; close the server (connections still open after 2 s are cut); drain again within the same budget, because a request that was already in flight can publish while the server is closing; stop the workers, waiting for in-flight attempts so their spans end; write whatever is left to the dead-letter log; flush telemetry; flush STDOUT and STDERR, then exit. A backstop timer forces exit if any step hangs.
+Retries do not hold a slot. A failed attempt is settled with `retry(delay)`, which returns the entry to the queue and frees the loop. I read "retried up to 3 times" as one attempt plus three retries. Backoff is exponential with full jitter, from a 200 ms base.
 
-**Dead letters.** An entry that exhausts its retries, or is still queued when the drain budget runs out, is written to STDERR as one JSON line containing the whole record. Nothing is dropped silently. On shutdown the leftover entries are written one at a time, waiting whenever STDERR is backed up, so the process does not hold a second copy of a full queue.
+Memory is bounded. The queue's invariant is `ready + delayed + in-flight ≤ capacity`, checked on publish. A retry keeps its slot, so `retry()` can never be refused, and a dequeued entry is released as soon as it is settled.
 
-**Output applies backpressure.** A write to STDOUT that finds the stream's buffer full is still accepted, but the attempts after it wait for the stream to drain before they write. A slow reader of STDOUT therefore slows the workers and fills the queue, which answers `503`, instead of growing the output buffer without bound. An attempt that times out while waiting has written nothing, so its retry cannot print the entry twice.
+How much memory that is depends on the entries. Every field is capped (timestamp 40 characters, message 16 KB, 32 meta values of 1 KB), so the largest entry is about 53,000 characters and the worst case at the default capacity is about 0.5 GB, or about twice that for text outside Latin-1, which Node.js stores at two bytes per character. Only a client that sends nothing but maximum-size entries gets there. The capacity counts entries, not bytes; a byte budget would be the tighter bound.
+
+Each attempt has a timeout. An attempt that runs longer than `PROCESS_TIMEOUT_MS` fails like any other failure, so a hung processor cannot hold a loop forever. The loop is freed at the timeout whether or not the processor stopped, so a `LogProcessor` must honour the abort signal. One that ignores it keeps running beyond the concurrency limit and can finish after its retry has started.
+
+### Shutdown and output
+
+On SIGTERM the service:
+
+1. answers new requests and `/readyz` with `503` while the workers drain the queue for up to `SHUTDOWN_DRAIN_MS`;
+2. closes the server, cutting connections that are still open after 2 s;
+3. drains again within the same budget, because a request that was already in flight can publish while the server is closing;
+4. stops the workers, waiting for in-flight attempts so their spans end;
+5. writes whatever is left to the dead-letter log;
+6. flushes telemetry, then STDOUT and STDERR, and exits.
+
+A backstop timer forces exit if any step hangs.
+
+An entry that exhausts its retries, or is still queued when the drain budget runs out, is dead-lettered: written to STDERR as one JSON line containing the whole record. Nothing is dropped silently. On shutdown the leftover entries are written one at a time, waiting whenever STDERR is backed up, so the process does not hold a second copy of a full queue.
+
+Output applies backpressure. A write to STDOUT that finds the stream's buffer full is still accepted, but the attempts after it wait for the stream to drain before they write. A slow reader of STDOUT therefore slows the workers and fills the queue, which answers `503`, instead of growing the output buffer without bound. An attempt that times out while waiting has written nothing, so its retry cannot print the entry twice.
 
 ## Scale
 
-"Designed with scale in mind" here means: the code that would have to change to scale out is confined to adapters and the composition root.
+The assignment asks for a design "with scale in mind". I took that to mean that scaling out should only touch the adapters and the composition root. The table shows how far that holds.
 
 | Step | What changes | Code touched |
 |---|---|---|
@@ -269,7 +290,7 @@ The interface does not fit a log such as Kafka, which has offsets instead of per
 
 ### Measured
 
-`pnpm load`, on an Apple-silicon laptop with default settings (5 workers, 100 ms simulated delay, so the ceiling is 5 / 0.1 s = 50 entries per second):
+`pnpm load` on my Apple-silicon laptop with default settings (5 workers, 100 ms simulated delay, so the ceiling is 5 / 0.1 s = 50 entries per second):
 
 | Scenario | Result |
 |---|---|
@@ -279,7 +300,7 @@ The interface does not fit a log such as Kafka, which has offsets instead of per
 | SIGTERM with 9,710 entries queued | Drained 500 more in the 10 s budget, wrote the remaining 9,210 to the dead-letter log, exited |
 | 30% simulated failure rate, 200 entries | 110 failed attempts retried; 198 entries processed, 2 dead-lettered after 4 attempts |
 
-The third row shows what protects the worker: the rate limiter counts requests, not entries, so one key can submit far more than the workers drain. The bounded queue is the backstop. Setting `ENTRY_RATE_LIMIT_PER_SEC` bounds entries per key as well.
+The third row shows what protects the worker. The rate limiter counts requests, not entries, so one key can submit far more than the workers drain, and the bounded queue is the backstop. Setting `ENTRY_RATE_LIMIT_PER_SEC` bounds entries per key as well.
 
 ## Guarantees and limits
 
@@ -346,11 +367,19 @@ pnpm test
 
 The HTTP SERVER span comes from auto-instrumentation, so it is checked in the child-process test with the console exporter, not with the in-memory exporter the other trace tests use.
 
-## Not built
+## Future improvements
 
-| | Why not |
-|---|---|
-| A second queue adapter (Redis, SQS) | Hours of work and infrastructure for the reviewer to run. A library such as BullMQ would also take over the concurrency and retry logic the assignment asks to see |
-| Idempotency keys | `job.id` (`batchId:index`) is the dedupe key a consumer would use; client-side retry dedupe needs an `Idempotency-Key` header and a store |
-| Per-key fairness | Needs per-key queues or partitioning by `keyId`, which every job already carries |
-| Durable queue | Would make `202` mean "stored". It is the first thing the external-queue step buys |
+In the order I would do them. The first four I left out on purpose: the assignment allows in-memory stores, and each of them needs infrastructure the reviewer would have to run.
+
+1. Put a durable queue behind the `LogQueue` port (SQS or Redis Streams). This is the biggest gap. A `202` would then mean "stored" instead of "held in memory", and a crash would no longer lose the queue. I did not build it because it is hours of work plus infrastructure for the reviewer to run, and a library such as BullMQ would take over the concurrency and retry logic the assignment asks to see. It would also be the first real test of the port, which so far has one implementation.
+2. Move the API keys and the rate limiter out of the process. With N replicas a key gets N × 10 requests per second, and keys only change with a restart. A key store in a database would also allow rotation, expiry and limits per key. Today every key gets the same limits.
+3. Stop one key from starving the others. The queue is shared, so a key that sends full batches can fill it and cause `503`s for everyone. This needs per-key queues or a share of the capacity per key. Every job already carries its `keyId`.
+4. Deduplicate client retries. A client that times out and resends a batch gets it ingested twice, under a new `batchId`. Fixing that takes an `Idempotency-Key` header and a store. On the consumer side `job.id` (`batchId:index`) is already the dedupe key.
+5. Bound the queue in bytes. The capacity counts entries, so the worst case at the defaults is somewhere between 0.5 and 1 GB. Counting bytes at publish would make the limit match what the process can hold.
+6. Pause the workers when whatever the processor depends on is down. Today a sustained outage dead-letters every entry within a couple of seconds. A circuit breaker would leave entries on the queue until attempts succeed again.
+7. Give dead letters somewhere to go. They are JSON lines on STDERR, which is enough to not lose them but not enough to replay them. A dead-letter queue and a small replay command would do it.
+8. Add histograms for queue wait and processing time. `queue.wait_ms` exists only as a span attribute, so its percentiles depend on which traces were sampled.
+9. Rework tracing for volume: span links instead of one long-lived trace per batch, and tail sampling in a collector so that traces with errors are kept while the rest are sampled down.
+10. Offer partial success as an option. All-or-nothing validation is simple for the client, but an agent with one malformed record in 500 has to repair or drop the whole batch.
+
+Smaller things: CI that runs lint, type-check, the tests and the Docker build (I skipped it for a take-home); a contract test suite for the `LogQueue` port, so that a second adapter has to pass what the in-memory one passes; sending the service's own logs over OTLP so they sit next to the traces in Dash0 (today `OTEL_LOGS_EXPORTER` defaults to `none` and logs go to STDOUT and STDERR); bounds on `timestamp`, which accepts any valid date, including one centuries away; and an OpenAPI description of the endpoint.
