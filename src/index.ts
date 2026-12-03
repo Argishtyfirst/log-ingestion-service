@@ -12,6 +12,7 @@ import { InMemoryLogQueue, type DeadLetter } from './infrastructure/in-memory-lo
 import { StdoutLogProcessor } from './infrastructure/stdout-log-processor';
 import { TokenBucketRateLimiter } from './infrastructure/token-bucket-rate-limiter';
 import { drained, errorFields, logger } from './observability/logger';
+import { observeQueue, recordDeadLetter } from './observability/metrics';
 import { fullJitterBackoff } from './processing/retry-policy';
 import { startWorker } from './processing/worker';
 
@@ -37,6 +38,7 @@ if (config.usingDevApiKeys) {
 
 /** False when STDERR is backed up. */
 function reportDeadLetter({ job, attempt, reason, error }: DeadLetter): boolean {
+    recordDeadLetter(reason);
     return logger.error('log entry dead-lettered', {
         job_id: job.id,
         key_id: job.keyId,
@@ -48,6 +50,7 @@ function reportDeadLetter({ job, attempt, reason, error }: DeadLetter): boolean 
 }
 
 const queue = new InMemoryLogQueue({ ...config.queue, onDeadLetter: reportDeadLetter });
+observeQueue(() => ({ depth: queue.depth, inFlight: queue.outstanding - queue.depth }));
 
 // This can be a full queue of whole records. Written one at a time, waiting whenever STDERR is backed up,
 // so a slow reader does not make the process hold a second copy of everything it is giving up on.

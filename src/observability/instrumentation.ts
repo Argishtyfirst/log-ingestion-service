@@ -10,11 +10,14 @@ function applyEnvDefaults(env: NodeJS.ProcessEnv): void {
     // The SDK installs no diagnostic logger unless this is set, so a wrong endpoint or token would fail silently.
     env.OTEL_LOG_LEVEL ??= 'error';
 
-    // Unset, the SDK also starts OTLP metric and log exporters; this service emits traces only.
-    env.OTEL_METRICS_EXPORTER ??= 'none';
+    // Unset, the SDK also starts an OTLP log exporter; this service writes its logs to STDOUT and STDERR.
     env.OTEL_LOGS_EXPORTER ??= 'none';
 
-    // Unset, the SDK would export to localhost:4318.
+    // Metrics go wherever OTLP is pointed. Without an endpoint the SDK would export to localhost:4318.
+    const hasMetricsDestination = env.OTEL_EXPORTER_OTLP_ENDPOINT || env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT;
+    env.OTEL_METRICS_EXPORTER ??= hasMetricsDestination ? 'otlp' : 'none';
+
+    // The same for traces.
     const hasDestination =
         env.OTEL_TRACES_EXPORTER || env.OTEL_EXPORTER_OTLP_ENDPOINT || env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT;
     if (!hasDestination) {

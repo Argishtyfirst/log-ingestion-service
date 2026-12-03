@@ -8,6 +8,7 @@ The assignment text is in [ASSIGNMENT.md](./ASSIGNMENT.md).
 - [API](#api)
 - [How it works](#how-it-works)
 - [Tracing](#tracing)
+- [Metrics](#metrics)
 - [Design decisions](#design-decisions)
 - [Scale](#scale)
 - [Guarantees and limits](#guarantees-and-limits)
@@ -33,15 +34,15 @@ curl -i -X POST http://localhost:3003/logs/json \
   -d '[{"timestamp":"2024-11-01T12:00:00Z","level":"error","message":"Disk usage above 90%","meta":{"host":"prod-server-1","service":"disk-monitor"}}]'
 ```
 
-Without configuration the service runs with a built-in development key and tracing switched off, and says so on start-up.
+Without configuration the service runs with a built-in development key and exports no telemetry, and says so on start-up.
 
-### Send traces to Dash0
+### Send traces and metrics to Dash0
 
 ```bash
 cp .env.example .env
 ```
 
-Set `OTEL_EXPORTER_OTLP_ENDPOINT` and the auth token in `OTEL_EXPORTER_OTLP_HEADERS` (both are under *Settings* in Dash0), then `pnpm start`. No vendor code is involved: the service uses `@opentelemetry/sdk-node` and the standard `OTEL_*` variables.
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` and the auth token in `OTEL_EXPORTER_OTLP_HEADERS` (both are under *Settings* in Dash0), then `pnpm start`. Traces and metrics go to the same endpoint. No vendor code is involved: the service uses `@opentelemetry/sdk-node` and the standard `OTEL_*` variables.
 
 ### See traces without an account
 
@@ -49,7 +50,7 @@ Set `OTEL_EXPORTER_OTLP_ENDPOINT` and the auth token in `OTEL_EXPORTER_OTLP_HEAD
 pnpm start:console
 ```
 
-prints every span to STDOUT.
+prints every span to STDOUT. Add `OTEL_METRICS_EXPORTER=console` to print the metrics too.
 
 ### Other commands
 
@@ -142,7 +143,7 @@ src/
 ├── ingestion/               use case: validated records → jobs on the queue
 ├── processing/              worker loops, one attempt, timeout, retry policy
 ├── infrastructure/          outbound adapters: in-memory queue, key store, token bucket, stdout processor
-└── observability/           OpenTelemetry bootstrap, span names and attributes, logger
+└── observability/           OpenTelemetry bootstrap, span names and attributes, metrics, logger
 test/                        mirrors src/
 ```
 
@@ -187,6 +188,23 @@ Only the trace context (`traceparent`, `tracestate`) crosses the queue. Baggage 
 **Child span, not a link.** The assignment asks for a child span per entry, so the worker span is a child of the request's trace. The messaging conventions prefer a *link* from the processing span to the creating span, and allow parent/child for single messages. Parent/child has a cost at scale: with a deep backlog a trace stays open for minutes and can hold up to 2 + 500 × 4 spans. Switching is one change in `processing/run-attempt.ts` (start the span as a root with `links` to the extracted context).
 
 **ERROR on every failed attempt.** A span for an attempt that failed is marked ERROR even if a later attempt succeeds, because that attempt did fail and the assignment asks for failures to be marked. The trade-off is that transient failures count towards the error rate of `process logs.ingest`. `worker.outcome` separates the two cases: `retry` is transient, `dead_lettered` is final.
+
+## Metrics
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `ingestion.queue.depth` | Gauge | Entries waiting: ready, or delayed for a retry. The same definition as the `queue.depth` span attribute |
+| `ingestion.queue.in_flight` | Gauge | Entries a worker is processing |
+| `ingestion.entries.accepted` | Counter | Entries put on the queue |
+| `ingestion.processing.attempts` | Counter | Processing attempts, by `worker.outcome`: `processed`, `retry` or `dead_lettered` |
+| `ingestion.entries.dead_lettered` | Counter | Entries given up on, by `dead_letter.reason`: `exhausted` or `shutdown` |
+| `ingestion.requests.throttled` | Counter | Requests answered `429`, by `rate_limit.kind`: `requests`, `entries` or `address` |
+
+The HTTP instrumentation adds the standard `http.server.request.duration` histogram.
+
+- **Why a gauge for the queue.** The `queue.depth` span attribute is only written when a worker picks an entry up, so it says nothing when the workers are stalled. The gauge is read at every export.
+- **No per-key series.** No metric carries the API key id: a series per key would grow with the number of tenants. The key id is on the request span.
+- **Export.** Metrics go over OTLP to the same endpoint as traces, every 60 s by default (`OTEL_METRIC_EXPORT_INTERVAL`) and once more on shutdown. `OTEL_METRICS_EXPORTER=none` turns them off. Like the rate limit, they are per process.
 
 ## Design decisions
 
@@ -309,17 +327,18 @@ An invalid value stops start-up with one line on STDERR naming each variable.
 pnpm test
 ```
 
-118 tests, about one second. They cover:
+158 tests, under two seconds. They cover:
 
 - configuration parsing: defaults, blank values, rejected values and combinations, API key rules;
-- the rate limiter against an injected clock;
+- the rate limiter against an injected clock, including charging more than one unit;
 - the queue: ordering, capacity, parked receivers, abort, delayed retries, settle-once;
-- the simulated processor: the delay, the STDOUT line, failures, cancellation;
+- the simulated processor: the delay, the STDOUT line, failures, cancellation, and waiting when STDOUT is backed up;
 - the worker: the concurrency limit, retry then success, dead-lettering after four attempts, backoff not holding a slot, timeouts, stopping;
-- the HTTP layer with supertest: every status code above, and middleware order;
+- the HTTP layer with supertest: every status code above, middleware order, and the three rate limits (per key, per entry, per client address);
+- the metrics, with an in-memory metric exporter: every counter and gauge above;
 - the trace shape, with an in-memory span exporter: parent/child across the queue, the four required attributes, ERROR status and recorded exceptions on failed attempts;
 - the shutdown order and the shared drain budget, against an injected clock;
-- the service as a child process, started from source the way `pnpm dev` starts it: a batch ingested, traced and drained on SIGTERM, and the two start-up failures (invalid configuration, port already in use).
+- the service as a child process, started from source the way `pnpm dev` starts it: a batch ingested, traced, measured and drained on SIGTERM; a shutdown that has to dead-letter what it could not process; and the two start-up failures (invalid configuration, port already in use).
 
 The HTTP SERVER span comes from auto-instrumentation, so it is checked in the child-process test with the console exporter, not with the in-memory exporter the other trace tests use.
 
@@ -328,7 +347,6 @@ The HTTP SERVER span comes from auto-instrumentation, so it is checked in the ch
 | | Why not |
 |---|---|
 | A second queue adapter (Redis, SQS) | Hours of work and infrastructure for the reviewer to run. A library such as BullMQ would also take over the concurrency and retry logic the assignment asks to see |
-| Metrics | The assignment asks for traces. The first metric to add would be a queue-depth gauge: a span attribute cannot show saturation when the workers are stalled |
 | Idempotency keys | `job.id` (`batchId:index`) is the dedupe key a consumer would use; client-side retry dedupe needs an `Idempotency-Key` header and a store |
 | Per-key fairness | Needs per-key queues or partitioning by `keyId`, which every job already carries |
 | Durable queue | Would make `202` mean "stored". It is the first thing the external-queue step buys |

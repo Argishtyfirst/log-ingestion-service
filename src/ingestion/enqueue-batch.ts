@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { ROOT_CONTEXT, SpanKind, SpanStatusCode, propagation, trace } from '@opentelemetry/api';
 import type { LogRecord } from '../domain/log-record';
 import type { LogJob, LogQueue, PublishResult } from '../domain/ports';
+import { recordAccepted } from '../observability/metrics';
 import { ATTR, SPAN, failSpan, getTracer, messagingAttributes } from '../observability/tracing';
 
 export interface EnqueueBatchInput {
@@ -42,7 +43,9 @@ export async function enqueueBatch(input: EnqueueBatchInput): Promise<EnqueueBat
                 }));
 
                 const result = await queue.publish(jobs);
-                if (!result.ok) {
+                if (result.ok) {
+                    recordAccepted(jobs.length);
+                } else {
                     span.setAttribute(ATTR.ERROR_TYPE, 'queue_full');
                     span.setStatus({ code: SpanStatusCode.ERROR, message: 'queue full' });
                 }

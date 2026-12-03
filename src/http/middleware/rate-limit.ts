@@ -1,15 +1,14 @@
 import type { RequestHandler, Response } from 'express';
 import type { RateLimitDecision, RateLimiter } from '../../domain/ports';
 import { errorFields, logger } from '../../observability/logger';
+import { recordThrottled, type RateLimitKind } from '../../observability/metrics';
 import { clientAddressKey } from '../client-address';
 import { sendProblem, setRetryAfter } from '../problem';
 import { authenticatedKey } from './authenticate';
 
-export type Limit = 'address' | 'requests' | 'entries';
-
 export interface Charge {
     limiter: RateLimiter;
-    limit: Limit;
+    limit: RateLimitKind;
     key: string;
     cost?: number;
     /** Sent to the client with the 429. */
@@ -30,6 +29,7 @@ export async function withinLimit(res: Response, charge: Charge): Promise<boolea
     }
 
     if (decision.allowed) return true;
+    recordThrottled(charge.limit);
     setRetryAfter(res, decision.retryAfterMs);
     sendProblem(res, 429, charge.detail);
     return false;

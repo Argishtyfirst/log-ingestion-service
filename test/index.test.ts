@@ -15,6 +15,7 @@ const START_ARGS = [
     './src/observability/instrumentation.ts',
     'src/index.ts',
 ];
+const CONSOLE_TELEMETRY = { OTEL_TRACES_EXPORTER: 'console', OTEL_METRICS_EXPORTER: 'console' };
 const WAIT = { timeout: 20_000, interval: 25 };
 const TEST_TIMEOUT_MS = 30_000;
 
@@ -86,9 +87,9 @@ async function withService(
 
 describe.concurrent('the service as a process', () => {
     it(
-        'ingests a batch, traces it end to end, and drains on SIGTERM',
+        'ingests a batch, traces and measures it end to end, and drains on SIGTERM',
         () =>
-            withService({ PORT: '0', PROCESS_DELAY_MS: '10', OTEL_TRACES_EXPORTER: 'console' }, async (service) => {
+            withService({ PORT: '0', PROCESS_DELAY_MS: '10', ...CONSOLE_TELEMETRY }, async (service) => {
                 const port = await service.port();
 
                 const res = await fetch(`http://127.0.0.1:${port}/logs/json`, {
@@ -127,6 +128,15 @@ describe.concurrent('the service as a process', () => {
                 expect(output).toContain("name: 'process logs.ingest'");
                 expect(output).toContain(`traceId: '${String(processed()[0].trace_id)}'`);
                 expect(output).not.toMatch(/\/livez|\/readyz/);
+                // So are metrics, which shows the gauges and counters reach the SDK's meter provider.
+                for (const metric of [
+                    'ingestion.queue.depth',
+                    'ingestion.queue.in_flight',
+                    'ingestion.entries.accepted',
+                    'ingestion.processing.attempts',
+                ]) {
+                    expect(output).toContain(`name: '${metric}'`);
+                }
                 expect(jsonLines(output).find((line) => line.message === 'shutdown complete')).toMatchObject({
                     abandoned: 0,
                 });
@@ -138,7 +148,13 @@ describe.concurrent('the service as a process', () => {
         'writes what it could not process to the dead-letter log on shutdown, and exits 1',
         () =>
             withService(
-                { PORT: '0', WORKER_CONCURRENCY: '1', PROCESS_DELAY_MS: '1000', SHUTDOWN_DRAIN_MS: '50' },
+                {
+                    PORT: '0',
+                    WORKER_CONCURRENCY: '1',
+                    PROCESS_DELAY_MS: '1000',
+                    SHUTDOWN_DRAIN_MS: '50',
+                    OTEL_METRICS_EXPORTER: 'console',
+                },
                 async (service) => {
                     const port = await service.port();
                     const batch = Array.from({ length: 5 }, (_, index) => ({
@@ -170,6 +186,8 @@ describe.concurrent('the service as a process', () => {
                         batch.map((entry) => entry.message),
                     );
                     expect(deadLettered.length).toBeGreaterThanOrEqual(4);
+                    // Telemetry is flushed after the leftovers are reported, so the final export counts them.
+                    expect(service.stdout()).toContain("name: 'ingestion.entries.dead_lettered'");
                     expect(jsonLines(service.stdout()).find((line) => line.message === 'shutdown complete')).toEqual({
                         level: 'info',
                         message: 'shutdown complete',
