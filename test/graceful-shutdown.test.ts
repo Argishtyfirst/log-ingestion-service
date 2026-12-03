@@ -130,6 +130,21 @@ describe('gracefulShutdown', () => {
         expect(result).toEqual({ abandoned: 7 });
     });
 
+    it('waits for the abandoned entries to be reported before flushing telemetry', async () => {
+        const { calls, deps: d } = deps({
+            abandonRemaining: async () => {
+                await Promise.resolve();
+                calls.push('abandonRemaining');
+                return 2;
+            },
+        });
+
+        const result = await gracefulShutdown(d);
+
+        expect(calls.indexOf('abandonRemaining')).toBeLessThan(calls.indexOf('shutdownTelemetry'));
+        expect(result).toEqual({ abandoned: 2 });
+    });
+
     it('does not hang when the telemetry flush never finishes', async () => {
         const { clock, deps: d } = deps({ shutdownTelemetry: () => new Promise(() => {}), telemetryTimeoutMs: 20 });
 

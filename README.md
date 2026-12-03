@@ -216,7 +216,9 @@ Only the trace context (`traceparent`, `tracestate`) crosses the queue. Baggage 
 
 **Shutdown.** On SIGTERM: answer new requests and `/readyz` with `503` while the workers drain the queue for up to `SHUTDOWN_DRAIN_MS`; close the server (connections still open after 2 s are cut); drain again within the same budget, because a request that was already in flight can publish while the server is closing; stop the workers, waiting for in-flight attempts so their spans end; write whatever is left to the dead-letter log; flush telemetry; flush STDOUT and STDERR, then exit. A backstop timer forces exit if any step hangs.
 
-**Dead letters.** An entry that exhausts its retries, or is still queued when the drain budget runs out, is written to STDERR as one JSON line containing the whole record. Nothing is dropped silently.
+**Dead letters.** An entry that exhausts its retries, or is still queued when the drain budget runs out, is written to STDERR as one JSON line containing the whole record. Nothing is dropped silently. On shutdown the leftover entries are written one at a time, waiting whenever STDERR is backed up, so the process does not hold a second copy of a full queue.
+
+**Output applies backpressure.** A write to STDOUT that finds the stream's buffer full is still accepted, but the attempts after it wait for the stream to drain before they write. A slow reader of STDOUT therefore slows the workers and fills the queue, which answers `503`, instead of growing the output buffer without bound. An attempt that times out while waiting has written nothing, so its retry cannot print the entry twice.
 
 ## Scale
 

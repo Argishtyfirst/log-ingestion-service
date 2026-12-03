@@ -140,20 +140,22 @@ describe('InMemoryLogQueue', () => {
         expect(queue.outstanding).toBe(0);
     });
 
-    it('abandonRemaining dead-letters ready and delayed jobs and refuses new ones', async () => {
+    it('abandonRemaining hands back ready and delayed jobs for the caller to report, and refuses new ones', async () => {
         vi.useFakeTimers();
         const { queue, deadLetters } = queueWithDeadLetters();
         await queue.publish(jobs(3));
         const [first] = await queue.receive(1, never);
         await first.retry(10_000);
 
-        expect(queue.abandonRemaining()).toBe(3);
+        const abandoned = queue.abandonRemaining();
 
-        expect(deadLetters.map((d) => [d.job.id, d.reason]).sort()).toEqual([
-            ['job-0', 'shutdown'],
-            ['job-1', 'shutdown'],
-            ['job-2', 'shutdown'],
+        expect(abandoned.map((d) => [d.job.id, d.attempt, d.reason]).sort()).toEqual([
+            ['job-0', 2, 'shutdown'],
+            ['job-1', 1, 'shutdown'],
+            ['job-2', 1, 'shutdown'],
         ]);
+        // Not passed to the sink: the caller paces the reporting.
+        expect(deadLetters).toEqual([]);
         expect(queue.outstanding).toBe(0);
         expect((await queue.publish([job('late')])).ok).toBe(false);
         expect(vi.getTimerCount()).toBe(0);

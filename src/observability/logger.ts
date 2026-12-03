@@ -8,8 +8,9 @@ function withTraceContext(fields: Fields): Fields {
     return { ...fields, trace_id: spanContext.traceId, span_id: spanContext.spanId };
 }
 
-function write(stream: NodeJS.WriteStream, fields: Fields): void {
-    stream.write(JSON.stringify(withTraceContext(fields)) + '\n');
+/** False when the stream's buffer is full: the line is still accepted, but the caller should wait for `drained`. */
+function write(stream: NodeJS.WriteStream, fields: Fields): boolean {
+    return stream.write(JSON.stringify(withTraceContext(fields)) + '\n');
 }
 
 export const logger = {
@@ -18,8 +19,13 @@ export const logger = {
     error: (message: string, fields: Fields = {}) => write(process.stderr, { level: 'error', message, ...fields }),
 };
 
-export function writeStdoutLine(fields: Fields): void {
-    write(process.stdout, fields);
+export function writeStdoutLine(fields: Fields): boolean {
+    return write(process.stdout, fields);
+}
+
+/** Resolves once the stream has emptied its buffer. Only for use after a write returned false. */
+export function drained(stream: NodeJS.WriteStream): Promise<void> {
+    return new Promise((resolve) => stream.once('drain', resolve));
 }
 
 export function toError(value: unknown): Error {

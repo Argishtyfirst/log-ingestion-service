@@ -6,7 +6,8 @@ export interface ShutdownSteps {
     closeServer: () => Promise<void>;
     outstanding: () => number;
     stopWorker: () => Promise<void>;
-    abandonRemaining: () => number;
+    /** How many entries were given up on. May take time: reporting them is paced by the output stream. */
+    abandonRemaining: () => number | Promise<number>;
     shutdownTelemetry: () => Promise<void>;
     drainMs: number;
     telemetryTimeoutMs?: number;
@@ -38,7 +39,7 @@ export async function gracefulShutdown(steps: ShutdownSteps): Promise<{ abandone
     // A request that passed the draining check before the signal can still publish until the server has closed.
     await drain();
     await steps.stopWorker();
-    const abandoned = steps.abandonRemaining();
+    const abandoned = await steps.abandonRemaining();
 
     await Promise.race([steps.shutdownTelemetry(), sleep(telemetryTimeoutMs)]).catch((err) =>
         logger.warn('error flushing telemetry', errorFields(err)),

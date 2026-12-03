@@ -87,8 +87,12 @@ export class InMemoryLogQueue implements LogQueue {
         });
     }
 
-    /** Shutdown only, and deliberately not on the port: a broker would redeliver instead. */
-    abandonRemaining(): number {
+    /**
+     * Shutdown only, and deliberately not on the port: a broker would redeliver instead.
+     * Returns what was still queued instead of passing it to the sink: this can be a full queue, and the
+     * caller reports it at the pace its output can take.
+     */
+    abandonRemaining(): DeadLetter[] {
         this.closed = true;
         const remaining = this.ready.drain();
         for (const [timer, entry] of this.delayed) {
@@ -96,10 +100,7 @@ export class InMemoryLogQueue implements LogQueue {
             remaining.push(entry);
         }
         this.delayed.clear();
-        for (const { job, attempt } of remaining) {
-            this.onDeadLetter({ job, attempt, reason: 'shutdown' });
-        }
-        return remaining.length;
+        return remaining.map(({ job, attempt }) => ({ job, attempt, reason: 'shutdown' }));
     }
 
     private take(max: number): Delivery[] {

@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { SimulatedProcessingError, StdoutLogProcessor } from '../../src/infrastructure/stdout-log-processor';
 import { record } from '../support/fixtures';
@@ -67,5 +68,54 @@ describe('StdoutLogProcessor', () => {
         await rejection;
 
         expect(stdout).not.toHaveBeenCalled();
+    });
+
+    describe('when STDOUT is backed up', () => {
+        // The processor sleeps with node:timers/promises, which fake timers do not control.
+        beforeEach(() => {
+            vi.useRealTimers();
+        });
+
+        // Timers fire in order of expiry, so by the time this resolves an attempt with no delay has run as far
+        // as it can. That holds on a slow machine too: it depends on ordering, not on elapsed time.
+        const untilParked = () => sleep(5);
+
+        async function backedUpProcessor() {
+            const processor = new StdoutLogProcessor({ delayMs: 0 });
+            stdout.mockImplementationOnce(() => false);
+            await processor.process(record({ message: 'first' }), never);
+            return processor;
+        }
+
+        it('still writes the entry that found the buffer full', async () => {
+            await backedUpProcessor();
+
+            expect(stdout).toHaveBeenCalledTimes(1);
+        });
+
+        it('holds the next entry until the stream drains', async () => {
+            const processor = await backedUpProcessor();
+
+            const second = processor.process(record({ message: 'second' }), never);
+            await untilParked();
+            expect(stdout).toHaveBeenCalledTimes(1);
+
+            process.stdout.emit('drain');
+            await second;
+            expect(stdout).toHaveBeenCalledTimes(2);
+        });
+
+        it('fails an attempt that times out while waiting, without writing it', async () => {
+            const processor = await backedUpProcessor();
+            const controller = new AbortController();
+
+            const second = processor.process(record({ message: 'second' }), controller.signal);
+            const rejection = expect(second).rejects.toThrow('timed out');
+            await untilParked();
+            controller.abort(new Error('timed out'));
+            await rejection;
+
+            expect(stdout).toHaveBeenCalledTimes(1);
+        });
     });
 });

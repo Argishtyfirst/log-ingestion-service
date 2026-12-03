@@ -8,10 +8,10 @@ import { loadConfig } from './config';
 import { gracefulShutdown } from './graceful-shutdown';
 import { createApp } from './http/app';
 import { InMemoryApiKeyStore } from './infrastructure/in-memory-api-key-store';
-import { InMemoryLogQueue } from './infrastructure/in-memory-log-queue';
+import { InMemoryLogQueue, type DeadLetter } from './infrastructure/in-memory-log-queue';
 import { StdoutLogProcessor } from './infrastructure/stdout-log-processor';
 import { TokenBucketRateLimiter } from './infrastructure/token-bucket-rate-limiter';
-import { errorFields, logger } from './observability/logger';
+import { drained, errorFields, logger } from './observability/logger';
 import { fullJitterBackoff } from './processing/retry-policy';
 import { startWorker } from './processing/worker';
 
@@ -35,18 +35,29 @@ if (config.usingDevApiKeys) {
     logger.warn('The built-in development API key is active. NODE_ENV=production refuses to start like this.');
 }
 
-const queue = new InMemoryLogQueue({
-    ...config.queue,
-    onDeadLetter: ({ job, attempt, reason, error }) =>
-        logger.error('log entry dead-lettered', {
-            job_id: job.id,
-            key_id: job.keyId,
-            attempt,
-            reason,
-            error,
-            record: job.record,
-        }),
-});
+/** False when STDERR is backed up. */
+function reportDeadLetter({ job, attempt, reason, error }: DeadLetter): boolean {
+    return logger.error('log entry dead-lettered', {
+        job_id: job.id,
+        key_id: job.keyId,
+        attempt,
+        reason,
+        error,
+        record: job.record,
+    });
+}
+
+const queue = new InMemoryLogQueue({ ...config.queue, onDeadLetter: reportDeadLetter });
+
+// This can be a full queue of whole records. Written one at a time, waiting whenever STDERR is backed up,
+// so a slow reader does not make the process hold a second copy of everything it is giving up on.
+async function reportAbandoned(): Promise<number> {
+    const abandoned = queue.abandonRemaining();
+    for (const deadLetter of abandoned) {
+        if (!reportDeadLetter(deadLetter)) await drained(process.stderr);
+    }
+    return abandoned.length;
+}
 
 let draining = false;
 let shuttingDown = false;
@@ -140,7 +151,7 @@ async function shutdown(reason: string): Promise<void> {
         closeServer,
         outstanding: () => queue.outstanding,
         stopWorker: () => worker.stop(),
-        abandonRemaining: () => queue.abandonRemaining(),
+        abandonRemaining: reportAbandoned,
         shutdownTelemetry,
         drainMs: config.shutdownDrainMs,
         telemetryTimeoutMs: TELEMETRY_TIMEOUT_MS,

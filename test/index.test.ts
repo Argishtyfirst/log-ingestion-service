@@ -135,6 +135,52 @@ describe.concurrent('the service as a process', () => {
     );
 
     it(
+        'writes what it could not process to the dead-letter log on shutdown, and exits 1',
+        () =>
+            withService(
+                { PORT: '0', WORKER_CONCURRENCY: '1', PROCESS_DELAY_MS: '1000', SHUTDOWN_DRAIN_MS: '50' },
+                async (service) => {
+                    const port = await service.port();
+                    const batch = Array.from({ length: 5 }, (_, index) => ({
+                        timestamp: '2024-11-01T12:00:00Z',
+                        level: 'info',
+                        message: `entry-${index}`,
+                    }));
+
+                    const res = await fetch(`http://127.0.0.1:${port}/logs/json`, {
+                        method: 'POST',
+                        headers: { Authorization: 'Bearer dev-secret-key', 'Content-Type': 'application/json' },
+                        body: JSON.stringify(batch),
+                    });
+                    expect(res.status).toBe(202);
+
+                    service.signal('SIGTERM');
+                    expect(await service.exited).toBe(1);
+
+                    const processed = jsonLines(service.stdout())
+                        .filter((line) => line.event === 'log.processed')
+                        .map((line) => (line.record as { message: string }).message);
+                    const deadLettered = jsonLines(service.stderr())
+                        .filter((line) => line.message === 'log entry dead-lettered')
+                        .map((line) => [line.reason, (line.record as { message: string }).message]);
+
+                    // Nothing is dropped silently: every accepted entry is either processed or dead-lettered.
+                    expect(deadLettered.every(([reason]) => reason === 'shutdown')).toBe(true);
+                    expect([...processed, ...deadLettered.map(([, message]) => message)].sort()).toEqual(
+                        batch.map((entry) => entry.message),
+                    );
+                    expect(deadLettered.length).toBeGreaterThanOrEqual(4);
+                    expect(jsonLines(service.stdout()).find((line) => line.message === 'shutdown complete')).toEqual({
+                        level: 'info',
+                        message: 'shutdown complete',
+                        abandoned: deadLettered.length,
+                    });
+                },
+            ),
+        TEST_TIMEOUT_MS,
+    );
+
+    it(
         'exits 1 with one line naming the variable when the configuration is invalid',
         () =>
             withService({ PORT: 'abc' }, async (service) => {
