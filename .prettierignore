@@ -1,0 +1,6 @@
+dist
+coverage
+node_modules
+pnpm-lock.yaml
+# Markdown tables are hand-aligned for reading in a terminal.
+*.md

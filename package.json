@@ -1,0 +1,47 @@
+{
+  "name": "log-ingestion-service",
+  "version": "1.0.0",
+  "private": true,
+  "packageManager": "pnpm@12.23.0",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "serve": "node --enable-source-maps --env-file-if-exists=.env --import ./dist/observability/instrumentation.js dist/index.js",
+    "start": "pnpm -s build && pnpm -s serve",
+    "start:console": "pnpm -s build && OTEL_TRACES_EXPORTER=console pnpm -s serve",
+    "dev": "tsx watch --env-file-if-exists=.env --import ./src/observability/instrumentation.ts src/index.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "load": "tsx scripts/load.ts"
+  },
+  "dependencies": {
+    "@opentelemetry/api": "~1.10.0",
+    "@opentelemetry/instrumentation-express": "0.73.0",
+    "@opentelemetry/instrumentation-http": "0.301.2",
+    "@opentelemetry/sdk-node": "0.301.2",
+    "express": "^5.3.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@opentelemetry/context-async-hooks": "3.1.1",
+    "@opentelemetry/core": "3.1.1",
+    "@opentelemetry/sdk-trace": "3.1.1",
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.20.7",
+    "@types/supertest": "^7.2.1",
+    "eslint": "^10.16.0",
+    "prettier": "^3.10.1",
+    "supertest": "^7.3.2",
+    "tsx": "^4.7.0",
+    "typescript": "^5.4.0",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  }
+}
