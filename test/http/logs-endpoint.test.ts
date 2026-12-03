@@ -372,21 +372,27 @@ describe('POST /logs/json', () => {
     });
 
     describe('draining', () => {
-        it('refuses new batches and fails the health check once shutdown has begun', async () => {
+        it('refuses new batches and reports not ready once shutdown has begun', async () => {
             const { app, queue } = build({ isDraining: () => true });
 
             expect((await post(app, [record()])).status).toBe(503);
-            expect((await request(app).get('/healthz')).status).toBe(503);
+            expect((await request(app).get('/readyz')).status).toBe(503);
             expect(queue.published).toHaveLength(0);
+        });
+
+        it('stays live while draining, so nothing restarts the process mid-drain', async () => {
+            const { app } = build({ isDraining: () => true });
+
+            expect((await request(app).get('/livez')).status).toBe(200);
         });
     });
 });
 
 describe('other routes', () => {
-    it('GET /healthz is unauthenticated and returns 200', async () => {
+    it.each(['/livez', '/readyz'])('GET %s is unauthenticated and returns 200', async (path) => {
         const { app } = build();
 
-        const res = await request(app).get('/healthz');
+        const res = await request(app).get(path);
 
         expect(res.status).toBe(200);
         expect(res.body).toEqual({ status: 'ok' });

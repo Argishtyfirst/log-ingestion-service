@@ -105,8 +105,9 @@ describe.concurrent('the service as a process', () => {
                 });
                 expect(res.status).toBe(202);
 
-                const health = await fetch(`http://127.0.0.1:${port}/healthz?probe=1`);
-                expect(health.status).toBe(200);
+                for (const probe of ['/livez', '/readyz?probe=1']) {
+                    expect((await fetch(`http://127.0.0.1:${port}${probe}`)).status).toBe(200);
+                }
 
                 const processed = () => jsonLines(service.stdout()).filter((line) => line.event === 'log.processed');
                 await vi.waitFor(() => expect(processed()).toHaveLength(1), WAIT);
@@ -125,7 +126,7 @@ describe.concurrent('the service as a process', () => {
                 expect(output).toContain("name: 'send logs.ingest'");
                 expect(output).toContain("name: 'process logs.ingest'");
                 expect(output).toContain(`traceId: '${String(processed()[0].trace_id)}'`);
-                expect(output).not.toContain('/healthz');
+                expect(output).not.toMatch(/\/livez|\/readyz/);
                 expect(jsonLines(output).find((line) => line.message === 'shutdown complete')).toMatchObject({
                     abandoned: 0,
                 });

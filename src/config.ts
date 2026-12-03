@@ -22,6 +22,11 @@ const envSchema = z.object({
     RATE_LIMIT_PER_SEC: int(10, 1),
     RATE_LIMIT_BURST: z.preprocess(blankAsUnset, z.coerce.number().int().min(1).optional()),
 
+    // Above the 60 s idle timeout common to load balancers, so the balancer closes idle connections, not the service.
+    HTTP_KEEP_ALIVE_TIMEOUT_MS: ms(65_000),
+    HTTP_HEADERS_TIMEOUT_MS: ms(10_000, 1),
+    HTTP_REQUEST_TIMEOUT_MS: ms(30_000, 1),
+
     MAX_BODY_BYTES: int(1_048_576, 1),
     MAX_BATCH_ENTRIES: int(500, 1),
     QUEUE_CAPACITY: int(10_000, 1),
@@ -78,6 +83,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     if (parsed.RETRY_BASE_MS > parsed.RETRY_MAX_MS) {
         throw new Error('RETRY_BASE_MS must be <= RETRY_MAX_MS');
     }
+    if (parsed.HTTP_HEADERS_TIMEOUT_MS > parsed.HTTP_REQUEST_TIMEOUT_MS) {
+        throw new Error(
+            'HTTP_HEADERS_TIMEOUT_MS must be <= HTTP_REQUEST_TIMEOUT_MS: the headers are part of the request',
+        );
+    }
 
     // Checked on the parsed keys, not on whether API_KEYS is set: .env.example can put the development key there.
     const apiKeys = parseApiKeys(parsed.API_KEYS);
@@ -93,6 +103,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
         rateLimit: {
             perSec: parsed.RATE_LIMIT_PER_SEC,
             burst: parsed.RATE_LIMIT_BURST ?? parsed.RATE_LIMIT_PER_SEC,
+        },
+        server: {
+            keepAliveTimeoutMs: parsed.HTTP_KEEP_ALIVE_TIMEOUT_MS,
+            headersTimeoutMs: parsed.HTTP_HEADERS_TIMEOUT_MS,
+            requestTimeoutMs: parsed.HTTP_REQUEST_TIMEOUT_MS,
         },
         http: {
             maxBodyBytes: parsed.MAX_BODY_BYTES,

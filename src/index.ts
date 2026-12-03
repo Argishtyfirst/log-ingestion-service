@@ -2,6 +2,7 @@
 import { shutdownTelemetry } from './observability/instrumentation';
 
 import { writeSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { loadConfig } from './config';
 import { gracefulShutdown } from './graceful-shutdown';
@@ -68,9 +69,17 @@ const worker = startWorker({
     processTimeoutMs: config.worker.processTimeoutMs,
 });
 
-const server = app.listen(config.port, (err?: Error) => {
-    // Express 5 also calls this when listening fails; the 'error' listener below handles that.
-    if (err) return;
+// Created here, not with app.listen(), so the timeouts are chosen and not inherited from Node's defaults.
+const server = createServer(
+    {
+        keepAliveTimeout: config.server.keepAliveTimeoutMs,
+        headersTimeout: config.server.headersTimeoutMs,
+        requestTimeout: config.server.requestTimeoutMs,
+    },
+    app,
+);
+
+server.listen(config.port, () => {
     // With PORT=0 the operating system picks the port, so report the one actually bound.
     const address = server.address();
     const port = typeof address === 'object' && address !== null ? address.port : config.port;

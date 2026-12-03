@@ -29,6 +29,8 @@ function applyEnvDefaults(env: NodeJS.ProcessEnv): void {
     }
 }
 
+const PROBE_PATHS = new Set(['/livez', '/readyz']);
+
 function startSdk(): NodeSDK {
     applyEnvDefaults(process.env);
 
@@ -36,7 +38,7 @@ function startSdk(): NodeSDK {
         instrumentations: [
             new HttpInstrumentation({
                 // Match the path only: probes often add a query string.
-                ignoreIncomingRequestHook: (request) => request.url?.split('?')[0] === '/healthz',
+                ignoreIncomingRequestHook: (request) => PROBE_PATHS.has(request.url?.split('?')[0] ?? ''),
             }),
             // Without layer spans the active span inside a handler is the SERVER span itself.
             new ExpressInstrumentation({

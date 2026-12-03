@@ -5,7 +5,7 @@ import { errorHandler, methodNotAllowed, notFound } from './middleware/error-han
 import { rateLimit } from './middleware/rate-limit';
 import { refuseWhileDraining } from './middleware/refuse-while-draining';
 import { requireJson } from './middleware/require-json';
-import { health } from './routes/health';
+import { liveness, readiness } from './routes/health';
 import { ingestLogs } from './routes/ingest-logs';
 
 export interface AppDeps {
@@ -26,7 +26,8 @@ export function createApp(deps: AppDeps): Express {
     const app = express();
     app.disable('x-powered-by');
 
-    app.get('/healthz', health(isDraining));
+    app.get('/livez', liveness);
+    app.get('/readyz', readiness(isDraining));
 
     // The body is parsed only after auth and rate limiting, so rejected callers cost no parsing.
     app.post(

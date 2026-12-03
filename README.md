@@ -105,9 +105,12 @@ Unknown top-level fields are rejected, not dropped: extra data belongs in `meta`
 
 Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem documents (`application/problem+json`).
 
-### `GET /healthz`
+### `GET /livez` and `GET /readyz`
 
-Unauthenticated. `200` normally, `503` once shutdown has begun.
+Unauthenticated, and not traced.
+
+- `/livez` (liveness) is `200` for as long as the process answers, including during shutdown, so an orchestrator does not restart it while the queue drains.
+- `/readyz` (readiness) is `200` normally and `503` once shutdown has begun, so a load balancer stops routing new requests here.
 
 ## How it works
 
@@ -193,6 +196,8 @@ Only the trace context (`traceparent`, `tracestate`) crosses the queue. Baggage 
 
 **Middleware order.** Authentication and rate limiting run before the body is parsed, so unauthenticated or throttled callers cannot make the process buffer and parse payloads. `express.json` is mounted on the route, not globally.
 
+**HTTP timeouts are set, not inherited.** Idle keep-alive connections stay open for 65 s, above the 60 s idle timeout common to load balancers, so the balancer is the side that closes them and never reuses a connection the service has just dropped. A client gets 10 s to send its headers and 30 s for the whole request, against Node's defaults of 60 s and 300 s. Node checks these on an interval, so a slow connection can live up to 30 s past its limit.
+
 **Validation is all-or-nothing and strict.** One invalid entry rejects the batch, so a client never has to work out which part of a request was accepted. An unknown field is an error, because accepting a record while dropping part of it is silent data loss. The alternative, used by OTLP, is partial success with a rejected count.
 
 **The queue interface is broker-shaped.** `publish` is all-or-nothing; `receive(max, signal)` is a long poll; each delivery is settled with `ack()`, `retry(delayMs)` or `deadLetter(reason)`. The attempt number and the queue depth come from the delivery, not from state kept in the worker, so the retry budget would survive redelivery to another process. Jobs are plain JSON, and the in-memory queue round-trips them through JSON to keep that honest.
@@ -205,7 +210,7 @@ Only the trace context (`traceparent`, `tracestate`) crosses the queue. Baggage 
 
 **Per-attempt timeout.** An attempt that runs longer than `PROCESS_TIMEOUT_MS` fails like any other failure, so a hung processor cannot hold a loop forever. The loop is freed at the timeout whether or not the processor stopped, so a `LogProcessor` must honour the abort signal: one that ignores it keeps running beyond the concurrency limit and can finish after its retry has started.
 
-**Shutdown.** On SIGTERM: answer new requests and `/healthz` with `503` while the workers drain the queue for up to `SHUTDOWN_DRAIN_MS`; close the server (connections still open after 2 s are cut); drain again within the same budget, because a request that was already in flight can publish while the server is closing; stop the workers, waiting for in-flight attempts so their spans end; write whatever is left to the dead-letter log; flush telemetry; flush STDOUT and STDERR, then exit. A backstop timer forces exit if any step hangs.
+**Shutdown.** On SIGTERM: answer new requests and `/readyz` with `503` while the workers drain the queue for up to `SHUTDOWN_DRAIN_MS`; close the server (connections still open after 2 s are cut); drain again within the same budget, because a request that was already in flight can publish while the server is closing; stop the workers, waiting for in-flight attempts so their spans end; write whatever is left to the dead-letter log; flush telemetry; flush STDOUT and STDERR, then exit. A backstop timer forces exit if any step hangs.
 
 **Dead letters.** An entry that exhausts its retries, or is still queued when the drain budget runs out, is written to STDERR as one JSON line containing the whole record. Nothing is dropped silently.
 
@@ -269,6 +274,9 @@ All optional. See [`.env.example`](./.env.example).
 | `API_KEYS` | a development key | Comma-separated `id:secret` pairs. Required when `NODE_ENV=production`: the service refuses to start if the development key is in use, whether by default or set explicitly |
 | `RATE_LIMIT_PER_SEC` | `10` | Sustained requests per second per key |
 | `RATE_LIMIT_BURST` | same as the rate | Bucket size |
+| `HTTP_KEEP_ALIVE_TIMEOUT_MS` | `65000` | How long an idle keep-alive connection stays open |
+| `HTTP_HEADERS_TIMEOUT_MS` | `10000` | Time allowed to receive the request headers |
+| `HTTP_REQUEST_TIMEOUT_MS` | `30000` | Time allowed to receive the whole request. Must not be below the headers timeout |
 | `MAX_BODY_BYTES` | `1048576` | |
 | `MAX_BATCH_ENTRIES` | `500` | |
 | `QUEUE_CAPACITY` | `10000` | Ready + delayed + in-flight entries |

@@ -9,6 +9,7 @@ describe('loadConfig', () => {
             port: 3003,
             usingDevApiKeys: true,
             rateLimit: { perSec: 10, burst: 10 },
+            server: { keepAliveTimeoutMs: 65_000, headersTimeoutMs: 10_000, requestTimeoutMs: 30_000 },
             http: { maxBodyBytes: 1_048_576, maxBatchEntries: 500 },
             queue: { capacity: 10_000 },
             worker: { concurrency: 5, maxRetries: 3, retryBaseMs: 200, retryMaxMs: 5000, processTimeoutMs: 2000 },
@@ -65,6 +66,10 @@ describe('loadConfig', () => {
         ['a concurrency too large to start', { WORKER_CONCURRENCY: '10000000000' }],
         ['a timeout that is not above the processing delay', { PROCESS_TIMEOUT_MS: '100', PROCESS_DELAY_MS: '100' }],
         ['a retry base above the retry maximum', { RETRY_BASE_MS: '9000', RETRY_MAX_MS: '100' }],
+        [
+            'a headers timeout above the request timeout',
+            { HTTP_HEADERS_TIMEOUT_MS: '5000', HTTP_REQUEST_TIMEOUT_MS: '1000' },
+        ],
         [
             'the development key set explicitly in production',
             { NODE_ENV: 'production', API_KEYS: 'local-dev:dev-secret-key' },
